@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Driver: run renga from the worktree without installing it.
+set -euo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+exec nix-shell "$here" --run "PYTHONPATH=$here python3 -m renga $(printf '%q ' "$@")"

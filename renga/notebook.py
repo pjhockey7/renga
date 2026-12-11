@@ -20,12 +20,49 @@ from pathlib import Path
 HEADING = re.compile(
     r"^##\s+thread:\s*(?P<slug>[^\s@]+)\s*(?:@(?P<state>[A-Za-z]+))?\s*$"
 )
-REPLY_OPEN = re.compile(r"^<!--\s*renga:reply\b(?P<attrs>[^>]*)-->\s*$")
-REPLY_CLOSE = re.compile(r"^<!--\s*/renga:reply\s*-->\s*$")
+# Reply markers, and how they drive vim folding.
+#
+# FOLD_MODELINE makes every "<!-- renga" a fold start and every "<!-- /renga" a
+# fold end, counting each occurrence on a line, and opens with foldlevel=1.
+# So the depth of a reply's fold is the number of markers on its lines:
+#
+#   newest reply in a thread   <!-- renga:latest model=X -->            depth 1: a fold, starts open
+#                              <!-- /renga:latest -->
+#   every earlier reply        <!-- renga:reply model=X --> <!-- renga:fold -->     depth 2: starts closed
+#                              <!-- /renga:reply --> <!-- /renga:fold -->
+#
+# normalize_markers() rewrites renga's own marker lines into that shape on every
+# append. All spellings, including the older bare renga:reply, parse the same.
+REPLY_OPEN = re.compile(
+    r"^<!--\s*renga:(?:reply|latest)\b(?P<attrs>[^>]*)-->"
+    r"(?:\s*<!--\s*renga:fold\s*-->)?\s*$"
+)
+REPLY_CLOSE = re.compile(
+    r"^<!--\s*/renga:(?:reply|latest)\s*-->(?:\s*<!--\s*/renga:fold\s*-->)?\s*$"
+)
+
+# Must sit within the first or last 5 lines of the file ('modelines').
+FOLD_MODELINE = (
+    r"<!-- vim: set foldmethod=marker"
+    r" foldmarker=<!--\ renga,<!--\ /renga foldlevel=1 : -->"
+)
+# An earlier FOLD_MODELINE, recognised so it can be replaced.
+_MODELINE_PREFIX = "<!-- vim: set foldmethod=marker foldmarker=<!--\\ renga"
 
 OPEN = "open"
 DONE = "done"
 HOLD = "hold"
+# Set by the daemon, never by the human: a request for this thread is in flight
+# or its reply is queued. Not OPEN, so it can never be picked up twice.
+WORKING = "working"
+
+# Action tags: the human sets one, the daemon acts on it once and replaces it
+# with the matching inert result (renga.tags). CLOSE has no result -- the
+# thread is gone.
+SAVE, SAVED = "save", "saved"
+LEARN, LEARNED = "learn", "learned"
+CLOSE = "close"
+ACTIONS = (SAVE, LEARN, CLOSE)
 
 
 @dataclass
@@ -111,16 +148,37 @@ class Notebook:
             return False
 
         block = [
-            f"<!-- renga:reply model={model} -->",
-            *text.strip().split("\n"),
-            "<!-- /renga:reply -->",
+            f"<!-- renga:latest model={model} -->",
+            *(_defuse(line) for line in text.strip().split("\n")),
+            "<!-- /renga:latest -->",
         ]
 
         at = thread.end
         # Keep exactly one blank line between the human's text and the reply.
         while at > thread.start + 1 and not self.lines[at - 1].strip():
             at -= 1
-        updated = self.lines[:at] + [""] + block + self.lines[at:]
+        updated = normalize_markers(self.lines[:at] + [""] + block + self.lines[at:])
+        _write_atomic(self.path, "\n".join(updated))
+        self.lines = updated
+        self.threads = _parse(updated)
+        return True
+
+    def thread_lines(self, slug: str) -> list[str]:
+        """The thread's lines, heading included, minus trailing blank lines."""
+        thread = self.find(slug)
+        if thread is None:
+            return []
+        lines = self.lines[thread.start : thread.end]
+        while lines and not lines[-1].strip():
+            lines.pop()
+        return lines
+
+    def remove_thread(self, slug: str) -> bool:
+        """Delete the thread's whole region, heading through its last line. Atomic."""
+        thread = self.find(slug)
+        if thread is None:
+            return False
+        updated = self.lines[: thread.start] + self.lines[thread.end :]
         _write_atomic(self.path, "\n".join(updated))
         self.lines = updated
         self.threads = _parse(updated)
@@ -139,6 +197,59 @@ class Notebook:
         _write_atomic(self.path, "\n".join(self.lines))
         self.threads = _parse(self.lines)
         return True
+
+
+def normalize_markers(lines: list[str]) -> list[str]:
+    """Rewrite renga's marker lines into the fold shape described at the top.
+
+    Per thread: the last reply gets the open (depth 1) form, every earlier one
+    the closed (depth 2) form. Also replaces an outdated fold modeline. Only
+    lines that parse as renga markers are touched -- never the human's text --
+    and the result is the same however many times it runs.
+    """
+    out = list(lines)
+    for i, line in enumerate(out[:5]):
+        if line.startswith(_MODELINE_PREFIX) and line != FOLD_MODELINE:
+            out[i] = FOLD_MODELINE
+
+    def rewrite(pairs: list[tuple[int, int, str]]) -> None:
+        for n, (start, end, attrs) in enumerate(pairs):
+            head = f"renga:latest {attrs}" if n == len(pairs) - 1 else f"renga:reply {attrs}"
+            head = "<!-- " + head.strip() + " -->"
+            if n == len(pairs) - 1:
+                out[start], out[end] = head, "<!-- /renga:latest -->"
+            else:
+                out[start] = head + " <!-- renga:fold -->"
+                out[end] = "<!-- /renga:reply --> <!-- /renga:fold -->"
+
+    pairs: list[tuple[int, int, str]] = []
+    opened: tuple[int, str] | None = None
+    for i, line in enumerate(out):
+        if HEADING.match(line):
+            rewrite(pairs)
+            pairs, opened = [], None
+        elif opened is None:
+            match = REPLY_OPEN.match(line)
+            if match:
+                opened = (i, match.group("attrs").strip())
+        elif REPLY_CLOSE.match(line):
+            pairs.append((opened[0], i, opened[1]))
+            opened = None
+    rewrite(pairs)
+    return out
+
+
+def _defuse(line: str) -> str:
+    """Indent a reply line that would parse as a heading or reply marker.
+
+    Replies are model text, and a thread about the notebook format will quote
+    these lines. Written verbatim, one would close the reply early or start a
+    new thread, and the rest would read as human text: pending forever. All
+    three patterns are anchored at column 0, so one space disarms them.
+    """
+    if HEADING.match(line) or REPLY_OPEN.match(line) or REPLY_CLOSE.match(line):
+        return " " + line
+    return line
 
 
 def _parse(lines: list[str]) -> list[Thread]:

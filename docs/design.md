@@ -21,7 +21,7 @@ machine (NixOS, nvim 0.12.5, git 2.55.0) rather than assumed.
 renga/
 ├── providers/          model semantics, provider-neutral
 │   ├── base.py         Message / Request / Reply / Usage / Provider ABC
-│   ├── __init__.py     registry; resolve("anthropic/claude-opus-5")
+│   ├── __init__.py     registry; resolve("anthropic/claude-opus-5-5")
 │   ├── anthropic_provider.py
 │   └── google_provider.py
 ├── frontends/          editor semantics, editor-neutral
@@ -91,8 +91,11 @@ What *should* flow between threads is conclusions, not chatter. When a thread
 concludes something durable it gets written into `.renga/context.md`, and every thread
 started afterward inherits it.
 
-**Agents never write `context.md`.** They propose; the human accepts. This keeps a
-single writer on shared state and avoids two agents racing to promote.
+**Only the human promotes.** An agent writes `context.md` only when the human tags a
+thread `@learn`: the daemon asks the model for what the thread settled, appends it
+under *Decisions* labelled with the thread and date, and echoes it in the thread.
+The tag is the approval, there is one writer (the daemon, one action at a time),
+and nothing is promoted on the agent's own initiative.
 
 ### Append-only, single-writer-per-region
 
@@ -111,7 +114,7 @@ Per project, created by `renga init`:
 
 ```
 .renga/
-├── context.md      # shared prefix. Human-curated. Agents propose, never write.
+├── context.md      # shared prefix. Human-curated; @learn appends on request.
 ├── threads.md      # the working surface. Both write; append-only for agents.
 ├── config.toml     # optional per-project overrides (model, frontend)
 ├── sessions/       # per-thread transcripts, append-only, safe to delete
@@ -123,8 +126,8 @@ Global, holding the registry the daemon cycles through:
 ```
 ~/.config/renga/config.toml
 
-    model = "anthropic/claude-opus-5"
-    frontend = "files"
+    model = "anthropic/claude-opus-5-5"
+    frontend = "nvim"   # finds a running nvim holding threads.md; else acts like "files"
     poll_interval = 2.0
 
     [[projects]]
@@ -142,7 +145,7 @@ Every anchor is searchable text, so the format survives concurrent editing.
 ## thread: chart-downloads @open
 Can I stream MBTiles tiles on demand instead of bundling them?
 
-<!-- renga:reply model=anthropic/claude-opus-5 -->
+<!-- renga:reply model=anthropic/claude-opus-5-5 -->
 ...agent wrote this...
 <!-- /renga:reply -->
 
@@ -151,7 +154,23 @@ Can I stream MBTiles tiles on demand instead of bundling them?
 
 - Threads are `## thread: <slug> @<state>` headings.
 - State is a tag you flip in your editor: `@open`, `@done`, `@hold`.
+- `@working` is the daemon's own tag: it flips `@open` to `@working` when it sends
+  a thread to the model and back to `@open` when the reply is written, so you can
+  see a request is in flight. A daemon that starts and finds `@working` left behind
+  by a dead run reopens it.
+- Action tags run once on the next pass, then become an inert result:
+  `@save` → copy to `.renga/saved/<slug>.md`, tagged `@saved`; `@learn` → conclusions
+  appended to `context.md`, tagged `@learned`; `@close` → thread removed from
+  `threads.md`, with a copy in `.renga/trash/`. Copies are re-tagged `@hold` so
+  pasting one back parks it rather than re-asking. Logic in `renga/tags.py`.
 - The agent writes **both** reply markers itself. You never type a placeholder.
+- Every reply is a vim fold, via a modeline near the top of `threads.md` that makes
+  each `<!-- renga` a fold start and each `<!-- /renga` an end, with `foldlevel=1`.
+  The newest reply in a thread (`renga:latest`) is a depth-1 fold, so it starts
+  open and `zc` closes it. Earlier replies (`renga:reply` plus a `<!-- renga:fold -->`
+  comment on each marker line) are depth 2, so they start closed. The daemon
+  rewrites its own marker lines into this shape on every append; all spellings
+  parse the same.
 - Start a new thread by typing a new heading. No command, no mode.
 
 A thread is **pending** when it is `@open` and the last authored block in it is
@@ -189,7 +208,7 @@ local t = vim.uv.new_timer()
 t:start(2000, 2000, vim.schedule_wrap(function() vim.cmd("silent! checktime") end))
 ```
 
-Start nvim with `--listen /tmp/nvim-renga.sock` (or read `v:servername`).
+No `--listen` needed: every nvim already serves `v:servername` (`$XDG_RUNTIME_DIR/nvim.<pid>.0`), and the nvim front-end asks each one whether it holds `threads.md`. Pin one with `nvim_socket` only if several nvims have it open.
 
 ### Daemon side
 
@@ -216,12 +235,67 @@ the full cross-provider normalization problem.
 
 Notes that cost a day if rediscovered the hard way:
 
-- Model ids: `claude-opus-5`, `claude-sonnet-5`, `claude-haiku-4-5`. No date suffixes.
+- Model ids: `claude-opus-5-5` (default), `claude-sonnet-5-5`, `claude-haiku-5-5`. No date suffixes.
 - Use `thinking: {type: "adaptive"}`. The older `budget_tokens` form returns **400**
   on Opus 5.
 - `max_tokens` ~16000 for non-streaming. Lowball it and output truncates mid-sentence.
 - Check `ant auth status` before writing key handling — a zero-arg SDK client picks
   up an existing profile.
+
+### Tool calling
+
+Represented once, neutrally, in `providers/base.py`:
+
+```
+ToolSpec    what the model may call      (name, description, JSON Schema, strict)
+ToolCall    what the model asked for     (id, name, parsed arguments)
+ToolResult  what happened when you ran it (id, name, content, is_error)
+```
+
+Calls pair to results by `id`. The one-round exchange is a single `if`, and
+`Request.followup` builds the second request:
+
+```python
+reply = provider.complete(req)
+if reply.wants_tools:
+    results = [run(call) for call in reply.tool_calls]
+    reply = provider.complete(req.followup(reply, results))
+```
+
+A `while` here is what turns this into an agent. That stays opt-in.
+
+The one loop that exists is read-only exploration (`renga/tools.py`): `list_files`,
+`read_file`, `grep`, confined to the project root, refusing `.git` and common secret
+files. It is on per project via `tools = "read"` in `.renga/config.toml`, which
+`renga init` writes, and capped at `max_tool_rounds`. Each round's assistant turn
+is replayed in the provider's native form (`Message.native`) so thinking blocks
+and thought signatures survive, and the newest message carries a cache breakpoint
+so a round re-reads earlier rounds from cache.
+
+Rules the adapters enforce so callers never have to think about them:
+
+- **Arguments are always a parsed dict.** Never string-match serialized arguments;
+  escaping varies between models and providers.
+- **All results for one assistant turn ride in a single user message.** Splitting
+  them teaches models to stop issuing parallel calls.
+- **A failed tool still returns a result**, with `is_error=True`. Dropping it
+  leaves the model holding a call it cannot resolve.
+- **The assistant turn is replayed verbatim** via `Reply.to_message()` — keeping
+  only the text and dropping the calls breaks the pairing.
+
+Where the two providers actually differ, and where that is absorbed:
+
+| | Anthropic | Google |
+|---|---|---|
+| Declaration | `tools` with `input_schema` | `FunctionDeclaration.parameters_json_schema` (raw JSON Schema, no conversion) |
+| The call | `tool_use` block, id always present | part with `function_call`; `id` exists but may be unset |
+| The result | `tool_result` with `tool_use_id` | part with `function_response`, matched by **name** |
+| `strict` | enforced on the tool definition | no equivalent; advisory |
+
+Google's adapter therefore always sends the tool *name* back, passes a real id
+through when the model supplied one, and otherwise synthesises `renga:<i>:<name>` —
+an id that carries the name, so the adapter needs no per-request state and stays
+safe to share across concurrent threads.
 
 ### Caching
 
@@ -239,7 +313,40 @@ The shared prefix is the whole reason fan-out is affordable.
 - No npm, no bun, no `node_modules` anywhere.
 - No autonomous loops by default. Loops are a mode you ask for explicitly.
 - No auto-promotion to shared context.
-- Not a coding agent. It answers and discusses; editing the repo is not the job.
+
+Editing code **is** in scope. See "Editing" below.
+
+## Editing
+
+Threads edit code, which has consequences the question-answering design did not:
+
+- **`str_replace`, not diffs.** Models generate patches with wrong line numbers and
+  context; `patch` then fails or partially applies. A unique-string replacement
+  fails loudly instead, which is the property that matters. Whole-file rewrite
+  costs output tokens proportional to file size and destroys concurrent edits.
+- **Use the provider's trained editor tool where one exists.** Anthropic ships a
+  schema-less `text_editor_20250728` the model is trained on; prefer it over a
+  custom schema and hand-implement the same semantics for providers without one.
+- **Line numbers in `read_file` are required, not cosmetic** -- structured
+  addressing is what makes an edit instruction unambiguous.
+- **`safe_to_append(view)` must become `safe_to_write(path)`.** The dirty-buffer
+  hazard applies to every file the agent touches, not just the notebook. The nvim
+  implementation barely changes; `getbufvar(bufnr(path), "&modified")` is already
+  path-keyed.
+- **Agent-vs-agent races are new.** Append-only discipline solved human-vs-agent on
+  one file. Two threads editing the same source file is a different problem, and
+  parallel threads is the whole premise.
+
+### Open: isolation strategy
+
+Leading candidate, because it fits the bare-repo/worktree layout already in use:
+each editing thread gets `git worktree add .renga/work/<slug>`. Threads cannot
+collide, the working copy is never changed by something unread, review is
+`git diff`, and discarding is `git worktree remove`. Costs disk, and makes "where
+did it edit" a question with an answer.
+
+Alternatives not yet ruled out: serialise edits to one thread at a time per
+project; or edit in place and require clean git state per thread.
 
 ## Open questions
 

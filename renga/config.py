@@ -4,8 +4,8 @@ One file, hand-editable:
 
     ~/.config/renga/config.toml
 
-        model = "anthropic/claude-opus-5"
-        frontend = "files"
+        model = "anthropic/claude-opus-5-5"
+        frontend = "nvim"
         poll_interval = 2.0
 
         [[projects]]
@@ -26,13 +26,20 @@ from typing import Any
 import tomli_w
 
 DEFAULTS: dict[str, Any] = {
-    "model": "anthropic/claude-opus-5",
-    "frontend": "files",
+    "model": "anthropic/claude-opus-5-5",
+    # nvim: finds a running nvim holding threads.md and reloads it after each
+    # write; with none it behaves exactly like "files".
+    "frontend": "nvim",
     "poll_interval": 2.0,
     "max_tokens": 16000,
     "effort": None,
     "cache_ttl": "1h",
     "nvim_socket": None,
+    # "read": threads may explore the project with read-only tools (renga.tools).
+    # Anything else: threads see only context.md. `renga init` writes "read".
+    "tools": None,
+    # Upper bound on tool rounds per reply, so a wandering exploration stops.
+    "max_tool_rounds": 30,
 }
 
 
@@ -68,7 +75,13 @@ class Config:
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {k: v for k, v in self.settings.items() if v is not None}
+        # Only what differs from DEFAULTS: writing every default would pin it,
+        # and a later change to a default in code would never reach this user.
+        payload = {
+            k: v
+            for k, v in self.settings.items()
+            if v is not None and v != DEFAULTS.get(k)
+        }
         payload["projects"] = [{"path": str(p)} for p in self.projects]
         tmp = self.path.with_name(f".{self.path.name}.renga-tmp")
         tmp.write_bytes(tomli_w.dumps(payload).encode("utf-8"))

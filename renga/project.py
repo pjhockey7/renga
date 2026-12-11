@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import DEFAULTS, Config
+from .notebook import FOLD_MODELINE
 
 DIRNAME = ".renga"
 
@@ -18,7 +19,8 @@ Shared prefix. Every thread in this project is sent this file verbatim, so keep
 it stable -- anything volatile in here (timestamps, counters) invalidates the
 prompt cache for every thread at once.
 
-Agents never write this file. They propose; you decide what gets promoted.
+renga writes here only when you tag a thread @learn, appending what the thread
+settled under Decisions. Edit or move those entries freely.
 
 ## What this project is
 
@@ -27,15 +29,27 @@ Agents never write this file. They propose; you decide what gets promoted.
 ## Conventions
 """
 
-THREADS_TEMPLATE = """\
+THREADS_TEMPLATE = f"""\
 # Threads
+{FOLD_MODELINE}
 
 Start a thread with a heading. Save the file and the daemon picks it up.
 Flip @open to @done or @hold when you are finished with one.
+renga acts once on @save (copy to .renga/saved/), @learn (add its conclusions
+to context.md) and @close (remove it; a copy goes to .renga/trash/).
 
 ## thread: example @hold
 Delete this one. A thread is pending whenever the last thing written in it is
 yours, so you can follow up under a reply without typing any command.
+"""
+
+
+PROJECT_CONFIG_TEMPLATE = """\
+# Per-project overrides of ~/.config/renga/config.toml.
+
+# Let threads read this project's files (read-only: list, read, grep).
+# Remove the line to give threads only context.md.
+tools = "read"
 """
 
 
@@ -101,6 +115,7 @@ class Project:
         self.sessions_dir.mkdir()
         self.context_path.write_text(CONTEXT_TEMPLATE, encoding="utf-8")
         self.threads_path.write_text(THREADS_TEMPLATE, encoding="utf-8")
+        self.config_path.write_text(PROJECT_CONFIG_TEMPLATE, encoding="utf-8")
         return True
 
     # -- settings ---------------------------------------------------------

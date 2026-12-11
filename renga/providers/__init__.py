@@ -1,6 +1,6 @@
 """Provider registry.
 
-Models are addressed as "<provider>/<model>", e.g. "anthropic/claude-opus-5" or
+Models are addressed as "<provider>/<model>", e.g. "anthropic/claude-opus-5-5" or
 "google/gemini-4-neon". A bare "<provider>" resolves to that provider's default.
 
 Registration is lazy: a factory is stored, and the SDK is only imported when that
@@ -13,11 +13,17 @@ from __future__ import annotations
 from typing import Callable
 
 from .base import (
+    END_TURN,
+    MAX_TOKENS,
+    TOOL_USE,
     Message,
     Provider,
     ProviderError,
     Reply,
     Request,
+    ToolCall,
+    ToolResult,
+    ToolSpec,
     Usage,
 )
 
@@ -42,7 +48,7 @@ def get(name: str) -> Provider:
 
 
 def resolve(spec: str) -> tuple[Provider, str]:
-    """"anthropic/claude-opus-5" -> (AnthropicProvider, "claude-opus-5")."""
+    """"anthropic/claude-opus-5-5" -> (AnthropicProvider, "claude-opus-5-5")."""
     provider_name, _, model = spec.partition("/")
     provider = get(provider_name.strip())
     model = model.strip() or provider.default_model()
@@ -53,6 +59,12 @@ def complete(spec: str, system: str, messages: list[Message], **kw) -> Reply:
     """Convenience: resolve a spec and run one turn against it."""
     provider, model = resolve(spec)
     return provider.complete(Request(model=model, system=system, messages=messages, **kw))
+
+
+def request(spec: str, system: str, messages: list[Message], **kw) -> tuple[Provider, Request]:
+    """Build a Request without sending it -- needed for `Request.followup`."""
+    provider, model = resolve(spec)
+    return provider, Request(model=model, system=system, messages=messages, **kw)
 
 
 def _register_builtins() -> None:
@@ -73,15 +85,22 @@ def _register_builtins() -> None:
 _register_builtins()
 
 __all__ = [
+    "END_TURN",
+    "MAX_TOKENS",
+    "TOOL_USE",
     "Message",
     "Provider",
     "ProviderError",
     "Reply",
     "Request",
+    "ToolCall",
+    "ToolResult",
+    "ToolSpec",
     "Usage",
     "available",
     "complete",
     "get",
     "register",
+    "request",
     "resolve",
 ]

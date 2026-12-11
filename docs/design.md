@@ -272,6 +272,12 @@ is replayed in the provider's native form (`Message.native`) so thinking blocks
 and thought signatures survive, and the newest message carries a cache breakpoint
 so a round re-reads earlier rounds from cache.
 
+`model = "claude-code"` (or `"claude-code/<model>"`) bypasses the providers and the
+loop above: `renga/claude_code.py` runs `claude -p` in the project root with only
+Read/Grep/Glob, one Claude Code session per thread (follow-ups `--resume` it), and
+`ANTHROPIC_API_KEY` stripped from its environment so it bills the claude.ai
+subscription instead of API credits.
+
 Rules the adapters enforce so callers never have to think about them:
 
 - **Arguments are always a parsed dict.** Never string-match serialized arguments;

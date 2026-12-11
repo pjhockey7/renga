@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import frontends, providers, tags
+from . import claude_code, frontends, providers, tags
 from .config import Config
 from .frontends.base import Frontend, NotebookView
 from .notebook import (
@@ -151,6 +151,9 @@ class Daemon:
         if not messages:
             return None
 
+        if claude_code.is_spec(spec):
+            return self._answer_with_claude_code(state, thread, spec, settings)
+
         try:
             provider, req = providers.request(
                 spec,
@@ -200,6 +203,33 @@ class Daemon:
         )
         state.project.record(thread.slug, messages[-1].text, reply.text, reply.model)
         return Held(slug=thread.slug, text=reply.text, model=f"{spec}")
+
+    def _answer_with_claude_code(
+        self, state: ProjectState, thread: Thread, spec: str, settings: dict
+    ) -> Held:
+        """Hand the thread to `claude -p`; it runs its own (read-only) tool loop."""
+        project = state.project
+        try:
+            result = claude_code.answer_thread(
+                root=project.root,
+                sessions_dir=project.sessions_dir,
+                slug=thread.slug,
+                transcript=thread.transcript(),
+                spec=spec,
+                system_note=SYSTEM_PREAMBLE + "\n" + project.context(),
+                read_tools=settings.get("tools") == "read",
+            )
+        except claude_code.ClaudeCodeError as exc:
+            state.errors += 1
+            return Held(slug=thread.slug, text=f"**renga error:** {exc}", model=spec)
+        self.log(
+            state,
+            f"{thread.slug}: {result.turns} turns in {result.seconds:.0f}s on the "
+            f"subscription (~${result.api_cost_usd:.2f} at API prices)",
+        )
+        text = result.text or "**renga:** Claude Code ended without a written answer."
+        project.record(thread.slug, thread.prompt(), text, spec)
+        return Held(slug=thread.slug, text=text, model=spec)
 
     def flush(self, state: ProjectState) -> int:
         """Write whatever is queued, if the front-end says it is safe."""

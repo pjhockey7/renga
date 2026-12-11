@@ -106,6 +106,7 @@ def cmd_providers(args: argparse.Namespace) -> int:
         provider = providers.get(name)
         cache = "explicit prefix cache" if provider.supports_prefix_cache() else "implicit"
         print(f"  {name}/{provider.default_model()}  ({cache})")
+    print("  claude-code[/<model>]  (runs `claude -p`; bills a claude.ai subscription)")
     print("frontends:")
     for name in frontends.available():
         print(f"  {name}")

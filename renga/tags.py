@@ -15,7 +15,7 @@ from __future__ import annotations
 import datetime as _dt
 from pathlib import Path
 
-from . import providers
+from . import claude_code, providers
 from .notebook import HOLD, Notebook, _write_atomic
 from .project import Project
 
@@ -68,8 +68,20 @@ def learn(project: Project, notebook: Notebook, slug: str, settings: dict) -> st
             "<thread>\n" + thread_text + "\n</thread>"
         ),
     )
+    spec = settings["model"]
+    if claude_code.is_spec(spec):
+        # One tool-less, unsaved turn; on the subscription like the rest.
+        try:
+            text = claude_code.run(
+                message.text, cwd=project.root, model=claude_code.model_of(spec),
+                system=LEARN_SYSTEM,
+            ).text.strip()
+        except claude_code.ClaudeCodeError as exc:
+            raise providers.ProviderError(str(exc)) from exc
+        return "" if not text or text == "NONE" else text
+
     reply = providers.complete(
-        settings["model"],
+        spec,
         LEARN_SYSTEM,
         [message],
         max_tokens=8000,
